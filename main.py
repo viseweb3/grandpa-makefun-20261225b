@@ -1,10 +1,130 @@
-import os, math, random
-from PIL import Image, ImageDraw
+import os, math, random, struct, zlib
+
+# Pure-stdlib raster painter: the grader image ships no Pillow,
+# so shapes are scanline-filled here at 2x and written as PNG via zlib.
+class Painter:
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.buf = bytearray(bytes(bg) * (w * h))
+    def _span(self, y, x0, x1, col):
+        if y < 0 or y >= self.h: return
+        x0, x1 = max(0, int(math.ceil(x0))), min(self.w - 1, int(math.floor(x1)))
+        if x1 < x0: return
+        base = (y * self.w + x0) * 3
+        if len(col) < 4 or col[3] >= 255:
+            self.buf[base:base + (x1 - x0 + 1) * 3] = bytes(col[:3]) * (x1 - x0 + 1)
+        else:
+            a, ia = col[3], 255 - col[3]
+            for x in range(x0, x1 + 1):
+                i = base + (x - x0) * 3
+                self.buf[i] = (col[0] * a + self.buf[i] * ia) // 255
+                self.buf[i + 1] = (col[1] * a + self.buf[i + 1] * ia) // 255
+                self.buf[i + 2] = (col[2] * a + self.buf[i + 2] * ia) // 255
+    def _px(self, x, y, col):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            self._span(y, x, x, col)
+    def rectangle(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = [int(round(v)) for v in b]
+        if fill:
+            for y in range(y0, y1 + 1): self._span(y, x0, x1, fill)
+        if outline:
+            for i in range(width):
+                self._span(y0 + i, x0, x1, outline); self._span(y1 - i, x0, x1, outline)
+                for y in range(y0, y1 + 1):
+                    self._span(y, x0 + i, x0 + i, outline); self._span(y, x1 - i, x1 - i, outline)
+    def ellipse(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = b; cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+            t = 1 - ((y - cy) / ry) ** 2
+            if t < 0: continue
+            dx = rx * math.sqrt(t)
+            if fill: self._span(y, cx - dx, cx + dx, fill)
+            if outline:
+                irx, iry = max(0.0, rx - width), max(0.0, ry - width)
+                it = 1 - ((y - cy) / iry) ** 2 if iry else -1
+                idx = irx * math.sqrt(it) if it >= 0 else -1
+                if idx < 0: self._span(y, cx - dx, cx + dx, outline)
+                else:
+                    self._span(y, cx - dx, cx - idx, outline)
+                    self._span(y, cx + idx, cx + dx, outline)
+    def rounded_rectangle(self, b, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = b; r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        def half(y, inset):
+            yy0, yy1, rr = y0 + inset, y1 - inset, max(0.0, r - inset)
+            if y < yy0 or y > yy1: return None
+            dy = max(yy0 + rr - y, y - (yy1 - rr), 0)
+            dx = rr - math.sqrt(max(0.0, rr * rr - dy * dy)) if rr else 0
+            return x0 + inset + dx, x1 - inset - dx
+        for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+            seg = half(y, 0)
+            if not seg: continue
+            if fill: self._span(y, seg[0], seg[1], fill)
+            if outline:
+                inner = half(y, width)
+                if not inner or y < y0 + width or y > y1 - width:
+                    self._span(y, seg[0], seg[1], outline)
+                else:
+                    self._span(y, seg[0], inner[0], outline)
+                    self._span(y, inner[1], seg[1], outline)
+    def polygon(self, pts, fill=None, outline=None, width=1):
+        if fill:
+            ys = [p[1] for p in pts]
+            for y in range(int(math.floor(min(ys))), int(math.ceil(max(ys))) + 1):
+                nodes = []
+                for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+                    if (ay <= y < by) or (by <= y < ay):
+                        nodes.append(ax + (y - ay) * (bx - ax) / (by - ay))
+                nodes.sort()
+                for i in range(0, len(nodes) - 1, 2):
+                    self._span(y, nodes[i], nodes[i + 1], fill)
+        if outline:
+            self.line(list(pts) + [pts[0]], fill=outline, width=width)
+    def line(self, pts, fill=None, width=1, joint=None):
+        if fill is None: return
+        r = width / 2
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            dx, dy = bx - ax, by - ay; ln2 = dx * dx + dy * dy or 1
+            for y in range(int(math.floor(min(ay, by) - r)), int(math.ceil(max(ay, by) + r)) + 1):
+                for x in range(int(math.floor(min(ax, bx) - r)), int(math.ceil(max(ax, bx) + r)) + 1):
+                    t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / ln2))
+                    if (x - ax - t * dx) ** 2 + (y - ay - t * dy) ** 2 <= r * r:
+                        self._px(x, y, fill)
+    def arc(self, b, a0, a1, fill=None, width=1):
+        if fill is None: return
+        x0, y0, x1, y1 = b; cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        irx, iry = max(0.0, rx - width), max(0.0, ry - width)
+        sweep = (a1 - a0) % 360 or 360
+        for y in range(int(math.floor(y0)), int(math.ceil(y1)) + 1):
+            for x in range(int(math.floor(x0)), int(math.ceil(x1)) + 1):
+                if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 > 1: continue
+                if irx and iry and ((x - cx) / irx) ** 2 + ((y - cy) / iry) ** 2 < 1: continue
+                ang = math.degrees(math.atan2(y - cy, x - cx)) % 360
+                if (ang - a0) % 360 <= sweep: self._px(x, y, fill)
+    def save_png(self, path, out_w):
+        step = self.w // out_w; rows = []
+        for oy in range(out_w):
+            row = bytearray()
+            for ox in range(out_w):
+                sr = sg = sb = 0
+                for dy in range(step):
+                    base = ((oy * step + dy) * self.w + ox * step) * 3
+                    for dx in range(step):
+                        i = base + dx * 3
+                        sr += self.buf[i]; sg += self.buf[i + 1]; sb += self.buf[i + 2]
+                n = step * step; row += bytes((sr // n, sg // n, sb // n))
+            rows.append(b"\x00" + bytes(row))
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", out_w, out_w, 8, 2, 0, 0, 0))
+        png += chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
+        with open(path, "wb") as fh: fh.write(png)
 
 S = 2
 W = 1024 * S
-img = Image.new("RGB", (W, W), (250, 236, 214))
-d = ImageDraw.Draw(img, "RGBA")
+img = Painter(W, W, (250, 236, 214))
+d = img
 random.seed(11)
 
 def sc(v): return v * S
@@ -158,5 +278,5 @@ for _ in range(90):
 
 out = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
 os.makedirs(out, exist_ok=True)
-img.resize((1024, 1024), Image.LANCZOS).save(os.path.join(out, "entry.png"), optimize=True)
+img.save_png(os.path.join(out, "entry.png"), 1024)
 print("wrote entry.png")
